@@ -1,11 +1,22 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import Navbar from '../components/Navbar';
 import EngineerForm from '../components/EngineerForm';
 import EngineerList from '../components/EngineerList';
+import TaskForm, { EMPTY_FORM as EMPTY_TASK_FORM } from '../components/TaskForm';
+import TaskList, { OccupancyBar } from '../components/TaskList';
 import ChatTab from '../components/ChatTab';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
+
+function fmtDuration(from, to) {
+  if (!from) return '—';
+  const ms = (to ? new Date(to) : new Date()) - new Date(from);
+  if (ms < 0) return '—';
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
 
 const EMPTY_ENG_FORM = {
   name: '', email: '', role: '', skills: '',
@@ -40,6 +51,24 @@ export default function ManagerDashboard() {
   const [accLoading, setAccLoading] = useState(false);
   const [resettingId, setResettingId] = useState(null);
   const [resetPass, setResetPass] = useState('');
+
+  // ── Tasks tab state ────────────────────────────────────────────
+  const [tasks, setTasks] = useState([]);
+  const [occupancy, setOccupancy] = useState([]);
+  const [taskForm, setTaskForm] = useState(EMPTY_TASK_FORM);
+  const [editingTaskId, setEditingTaskId] = useState(null);
+
+  // ── Attendance tab state ───────────────────────────────────────
+  const [attBoard, setAttBoard] = useState([]);       // today's board
+  const [attHistory, setAttHistory] = useState([]);   // filtered history
+  const [attLoading, setAttLoading] = useState(false);
+  const [attFrom, setAttFrom] = useState('');
+  const [attTo, setAttTo] = useState('');
+  const [attEngFilter, setAttEngFilter] = useState('');
+  const [, forceTickAtt] = useState(0);               // minute-tick for live timers
+  const attTickRef = useRef(null);
+  const [taskFilter, setTaskFilter] = useState('All');
+  const [taskLoading, setTaskLoading] = useState(false);
 
   // ── Shared alerts ──────────────────────────────────────────────
   const [error, setError] = useState('');
@@ -134,6 +163,86 @@ export default function ManagerDashboard() {
 
   const filtered = filter === 'All' ? engineers : engineers.filter((e) => e.status === filter);
 
+  // ── Tasks ─────────────────────────────────────────────────────
+  const fetchTasks = useCallback(async () => {
+    setTaskLoading(true);
+    try {
+      const [tasksRes, occRes] = await Promise.all([
+        axios.get('/api/tasks'),
+        axios.get('/api/tasks/occupancy'),
+      ]);
+      setTasks(tasksRes.data);
+      setOccupancy(occRes.data);
+    } catch {
+      showError('Failed to fetch tasks.');
+    } finally {
+      setTaskLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'tasks') fetchTasks();
+  }, [activeTab, fetchTasks]);
+
+  const handleTaskSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const payload = {
+        ...taskForm,
+        estimatedLoad: Number(taskForm.estimatedLoad),
+        dueDate: taskForm.dueDate || undefined,
+      };
+      if (editingTaskId) {
+        await axios.put(`/api/tasks/${editingTaskId}`, payload);
+        notify('Task updated.');
+      } else {
+        await axios.post('/api/tasks', payload);
+        notify('Task assigned.');
+      }
+      setTaskForm(EMPTY_TASK_FORM);
+      setEditingTaskId(null);
+      fetchTasks();
+    } catch (err) {
+      showError(err.response?.data?.message || 'An error occurred.');
+    }
+  };
+
+  const handleTaskEdit = (task) => {
+    setEditingTaskId(task._id);
+    setTaskForm({
+      title: task.title,
+      description: task.description || '',
+      assignedTo: task.assignedTo?._id || '',
+      priority: task.priority,
+      estimatedLoad: task.estimatedLoad,
+      dueDate: task.dueDate ? task.dueDate.slice(0, 10) : '',
+      status: task.status,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleTaskDelete = async (id) => {
+    if (!window.confirm('Delete this task?')) return;
+    try {
+      await axios.delete(`/api/tasks/${id}`);
+      notify('Task deleted.');
+      fetchTasks();
+    } catch {
+      showError('Failed to delete task.');
+    }
+  };
+
+  const handleTaskCancel = () => {
+    setEditingTaskId(null);
+    setTaskForm(EMPTY_TASK_FORM);
+    setError('');
+  };
+
+  const filteredTasks = taskFilter === 'All'
+    ? tasks
+    : tasks.filter((t) => t.status === taskFilter);
+
   // ── User Accounts ──────────────────────────────────────────────
   const fetchUsers = useCallback(async () => {
     setAccLoading(true);
@@ -190,10 +299,75 @@ export default function ManagerDashboard() {
     }
   };
 
+  // ── Attendance ─────────────────────────────────────────────────
+  const fetchAttendanceToday = useCallback(async () => {
+    setAttLoading(true);
+    try {
+      const { data } = await axios.get('/api/attendance/today');
+      setAttBoard(data);
+    } catch {
+      showError('Failed to fetch attendance.');
+    } finally {
+      setAttLoading(false);
+    }
+  }, []);
+
+  const fetchAttendanceHistory = useCallback(async () => {
+    try {
+      const params = new URLSearchParams();
+      if (attFrom) params.set('from', attFrom);
+      if (attTo)   params.set('to',   attTo);
+      if (attEngFilter) params.set('engineerId', attEngFilter);
+      const { data } = await axios.get(`/api/attendance?${params}`);
+      setAttHistory(data);
+    } catch {
+      showError('Failed to fetch attendance history.');
+    }
+  }, [attFrom, attTo, attEngFilter]);
+
+  useEffect(() => {
+    if (activeTab === 'attendance') {
+      fetchAttendanceToday();
+      fetchAttendanceHistory();
+      // tick every 60s so live "elapsed" durations refresh
+      attTickRef.current = setInterval(() => forceTickAtt((n) => n + 1), 60000);
+    } else {
+      clearInterval(attTickRef.current);
+    }
+    return () => clearInterval(attTickRef.current);
+  }, [activeTab, fetchAttendanceToday, fetchAttendanceHistory]);
+
+  const ATT_OPTIONS = [
+    { value: 'Present',     icon: '🟢' },
+    { value: 'WFH',         icon: '🏠' },
+    { value: 'Half Day',    icon: '🕐' },
+    { value: 'Sick Leave',  icon: '🤒' },
+    { value: 'OOO',         icon: '✈️' },
+    { value: 'On Vacation', icon: '🌴' },
+  ];
+
+  const ATT_BADGE_CLASS = {
+    'Present':     'att-present',
+    'WFH':         'att-wfh',
+    'Half Day':    'att-halfday',
+    'Sick Leave':  'att-sick',
+    'OOO':         'att-ooo',
+    'On Vacation': 'att-vacation',
+  };
+
+  const boardStats = {
+    present:   attBoard.filter((r) => r.attendance?.status === 'Present').length,
+    wfh:       attBoard.filter((r) => r.attendance?.status === 'WFH').length,
+    leave:     attBoard.filter((r) => ['Sick Leave', 'OOO', 'On Vacation', 'Half Day'].includes(r.attendance?.status)).length,
+    notIn:     attBoard.filter((r) => !r.attendance).length,
+  };
+
   const tabs = [
-    { id: 'engineers', label: 'Engineers', icon: '⚙' },
-    { id: 'accounts', label: 'User Accounts', icon: '👤' },
-    { id: 'chat',     label: 'Team Chat',    icon: '💬', badge: chatUnread },
+    { id: 'engineers',  label: 'Engineers',    icon: '⚙' },
+    { id: 'tasks',      label: 'Tasks',        icon: '✓' },
+    { id: 'attendance', label: 'Attendance',   icon: '📅' },
+    { id: 'accounts',  label: 'User Accounts', icon: '👤' },
+    { id: 'chat',      label: 'Team Chat',    icon: '💬', badge: chatUnread },
   ];
 
   return (
@@ -271,6 +445,242 @@ export default function ManagerDashboard() {
               onEdit={handleEdit}
               onDelete={handleDelete}
             />
+          </>
+        )}
+
+        {/* ── Tasks tab ── */}
+        {activeTab === 'tasks' && (
+          <>
+            {/* Engineer occupancy overview */}
+            <div className="card">
+              <h2>Engineer Occupancy</h2>
+              {occupancy.length === 0 ? (
+                <p className="state-message">No engineers found.</p>
+              ) : (
+                <div className="occupancy-grid">
+                  {occupancy.map((eng) => (
+                    <div key={eng._id} className="occupancy-card">
+                      <div className="occ-card-header">
+                        <div className="profile-avatar-lg occ-avatar">{eng.name.split(' ').map((n) => n[0]).slice(0, 2).join('').toUpperCase()}</div>
+                        <div>
+                          <div className="eng-name">{eng.name}</div>
+                          <div className="eng-email">{eng.role}</div>
+                        </div>
+                        <span className={`occ-pct-chip ${eng.occupancy >= 90 ? 'occ-chip-danger' : eng.occupancy >= 70 ? 'occ-chip-warning' : 'occ-chip-ok'}`}>
+                          {eng.occupancy}%
+                        </span>
+                      </div>
+                      <OccupancyBar value={eng.occupancy} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <TaskForm
+              formData={taskForm}
+              setFormData={setTaskForm}
+              onSubmit={handleTaskSubmit}
+              onCancel={handleTaskCancel}
+              isEditing={!!editingTaskId}
+              engineers={engineers}
+              occupancy={occupancy}
+            />
+
+            <div className="card">
+              <h2>All Tasks ({tasks.length})</h2>
+              <div className="filter-row" style={{ padding: '0.75rem 1.25rem 0' }}>
+                {['All', 'Todo', 'In Progress', 'In Review', 'Done', 'Blocked'].map((f) => (
+                  <button
+                    key={f}
+                    className={`filter-btn ${taskFilter === f ? 'active' : ''}`}
+                    onClick={() => setTaskFilter(f)}
+                  >
+                    {f}
+                    <span className="filter-count">
+                      {f === 'All' ? tasks.length : tasks.filter((t) => t.status === f).length}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <div style={{ padding: '0.75rem 0 0' }}>
+                <TaskList
+                  tasks={filteredTasks}
+                  loading={taskLoading}
+                  onEdit={handleTaskEdit}
+                  onDelete={handleTaskDelete}
+                  showEngineer
+                />
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* ── Attendance tab ── */}
+        {activeTab === 'attendance' && (
+          <>
+            {/* Today's stats */}
+            <div className="stats-row" style={{ gridTemplateColumns: 'repeat(4,1fr)' }}>
+              <div className="stat-card stat-available">
+                <span className="stat-value">{boardStats.present}</span>
+                <span className="stat-label">🟢 Present</span>
+              </div>
+              <div className="stat-card stat-allocated">
+                <span className="stat-value">{boardStats.wfh}</span>
+                <span className="stat-label">🏠 WFH</span>
+              </div>
+              <div className="stat-card stat-leave">
+                <span className="stat-value">{boardStats.leave}</span>
+                <span className="stat-label">🤒 On Leave / OOO</span>
+              </div>
+              <div className="stat-card">
+                <span className="stat-value">{boardStats.notIn}</span>
+                <span className="stat-label">⏳ Not Checked In</span>
+              </div>
+            </div>
+
+            {/* Today's board */}
+            <div className="card">
+              <h2>Today's Attendance — {new Date().toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</h2>
+              {attLoading ? (
+                <p className="state-message">Loading...</p>
+              ) : attBoard.length === 0 ? (
+                <p className="state-message">No engineers found.</p>
+              ) : (
+                <div className="att-board-grid">
+                  {attBoard.map(({ engineer: eng, attendance: att }) => (
+                    <div key={eng._id} className={`att-board-card ${att ? ATT_BADGE_CLASS[att.status] + '-card' : 'att-not-in-card'}`}>
+                      <div className="att-board-avatar">
+                        {eng.name.split(' ').map((n) => n[0]).slice(0, 2).join('').toUpperCase()}
+                      </div>
+                      <div className="att-board-info">
+                        <div className="att-board-name">{eng.name}</div>
+                        <div className="att-board-role">{eng.role}</div>
+                        {att ? (
+                          <>
+                            <span className={`att-badge ${ATT_BADGE_CLASS[att.status]}`}>
+                              {ATT_OPTIONS.find((o) => o.value === att.status)?.icon} {att.status}
+                            </span>
+                            <div className="att-board-meta">
+                              {att.checkInTime && (
+                                <span>
+                                  In: {new Date(att.checkInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                  {att.checkOutTime && ` · Out: ${new Date(att.checkOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
+                                </span>
+                              )}
+                              {att.checkInTime && (
+                                <span className={`att-hours-chip ${att.checkOutTime ? 'att-hours-done' : 'att-hours-live'}`}>
+                                  {att.checkOutTime ? '✓' : '⏱'} {fmtDuration(att.checkInTime, att.checkOutTime || undefined)}
+                                  {!att.checkOutTime ? ' (live)' : ' worked'}
+                                </span>
+                              )}
+                              {att.note && <span className="att-board-note">"{att.note}"</span>}
+                            </div>
+                          </>
+                        ) : (
+                          <span className="att-badge att-not-in">⏳ Not checked in</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* History / filter */}
+            <div className="card">
+              <h2>Attendance History</h2>
+              <div className="att-filter-row">
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>From</label>
+                  <input type="date" value={attFrom} onChange={(e) => setAttFrom(e.target.value)} />
+                </div>
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>To</label>
+                  <input type="date" value={attTo} onChange={(e) => setAttTo(e.target.value)} />
+                </div>
+                <div className="form-group" style={{ flex: 2 }}>
+                  <label>Engineer</label>
+                  <select value={attEngFilter} onChange={(e) => setAttEngFilter(e.target.value)}>
+                    <option value="">All Engineers</option>
+                    {engineers.map((e) => (
+                      <option key={e._id} value={e._id}>{e.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-group" style={{ justifyContent: 'flex-end' }}>
+                  <label style={{ visibility: 'hidden' }}>Search</label>
+                  <button className="btn btn-primary" onClick={fetchAttendanceHistory}>Search</button>
+                </div>
+              </div>
+
+              {attHistory.length === 0 ? (
+                <p className="state-message">No records found. Select a date range and click Search.</p>
+              ) : (
+                <div className="table-wrapper" style={{ marginTop: '0.5rem' }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Engineer</th>
+                        <th>Date</th>
+                        <th>Status</th>
+                        <th>Check-in</th>
+                        <th>Check-out</th>
+                        <th>Hours Worked</th>
+                        <th>Note</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {attHistory.map((rec) => {
+                        const isToday = rec.date?.slice(0,10) === new Date().toISOString().slice(0,10);
+                        const hoursStr = rec.checkInTime
+                          ? fmtDuration(rec.checkInTime, rec.checkOutTime || (isToday ? undefined : null))
+                          : '—';
+                        const isLive = rec.checkInTime && !rec.checkOutTime && isToday;
+                        return (
+                          <tr key={rec._id}>
+                            <td>
+                              <div className="eng-name">{rec.engineer?.name}</div>
+                              <div className="eng-email">{rec.engineer?.role}</div>
+                            </td>
+                            <td style={{ whiteSpace: 'nowrap', fontSize: '0.85rem' }}>
+                              {new Date(rec.date).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}
+                            </td>
+                            <td>
+                              <span className={`att-badge ${ATT_BADGE_CLASS[rec.status]}`}>
+                                {ATT_OPTIONS.find((o) => o.value === rec.status)?.icon} {rec.status}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: '0.82rem', color: '#718096', whiteSpace: 'nowrap' }}>
+                              {rec.checkInTime
+                                ? new Date(rec.checkInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                : <span style={{ color: '#a0aec0' }}>—</span>}
+                            </td>
+                            <td style={{ fontSize: '0.82rem', color: '#718096', whiteSpace: 'nowrap' }}>
+                              {rec.checkOutTime
+                                ? new Date(rec.checkOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                : isLive
+                                  ? <span style={{ color: '#a0aec0', fontStyle: 'italic' }}>Still working</span>
+                                  : <span style={{ color: '#a0aec0' }}>—</span>}
+                            </td>
+                            <td>
+                              {rec.checkInTime ? (
+                                <span className={`att-hours-chip ${isLive ? 'att-hours-live' : 'att-hours-done'}`}>
+                                  {isLive ? '⏱' : '✓'} {hoursStr}{isLive ? '' : ''}
+                                </span>
+                              ) : <span style={{ color: '#a0aec0', fontSize: '0.82rem' }}>—</span>}
+                            </td>
+                            <td style={{ fontSize: '0.82rem', color: '#718096', maxWidth: '180px' }}>
+                              {rec.note || <span style={{ color: '#a0aec0' }}>—</span>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </>
         )}
 

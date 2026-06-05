@@ -1,5 +1,6 @@
 const express = require('express');
 const http = require('http');
+const path = require('path');
 const { Server } = require('socket.io');
 const mongoose = require('mongoose');
 const cors = require('cors');
@@ -16,6 +17,7 @@ const io = new Server(server, { cors: { origin: '*' } });
 
 app.use(cors());
 app.use(express.json());
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 mongoose
   .connect(process.env.MONGO_URI)
@@ -36,8 +38,11 @@ mongoose
 
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/engineers', require('./routes/engineers'));
+app.use('/api/tasks', require('./routes/tasks'));
 app.use('/api/groups', require('./routes/groups'));
 app.use('/api/messages', require('./routes/messages'));
+app.use('/api/upload', require('./routes/upload'));
+app.use('/api/attendance', require('./routes/attendance'));
 
 // ── Online presence: userId → socketId ──────────────────────────
 const onlineUsers = new Map(); // userId → Set of socketIds
@@ -78,7 +83,7 @@ io.on('connection', (socket) => {
   socket.on('leave_group', (groupId) => socket.leave(`group:${groupId}`));
 
   // ── Group message ─────────────────────────────────────────────
-  socket.on('group_message', async ({ groupId, text }) => {
+  socket.on('group_message', async ({ groupId, text, file }) => {
     try {
       const group = await Group.findById(groupId);
       if (!group) return;
@@ -87,8 +92,9 @@ io.on('connection', (socket) => {
         socket.user.role === 'manager' ||
         group.members.some((m) => m.toString() === userId);
       if (!isMember) return;
+      if (!text?.trim() && !file?.url) return;
 
-      const msg = await Message.create({ groupId, fromUser: userId, text });
+      const msg = await Message.create({ groupId, fromUser: userId, text: text || '', file: file || undefined });
       const populated = await msg.populate('fromUser', 'name');
       io.to(`group:${groupId}`).emit('new_message', populated);
     } catch (err) {
@@ -97,13 +103,14 @@ io.on('connection', (socket) => {
   });
 
   // ── DM ────────────────────────────────────────────────────────
-  socket.on('dm_message', async ({ toUserId, text }) => {
+  socket.on('dm_message', async ({ toUserId, text, file }) => {
     try {
+      if (!text?.trim() && !file?.url) return;
       // Determine initial status: delivered if recipient is online, else sent
       const recipientOnline = onlineUsers.has(toUserId) && onlineUsers.get(toUserId).size > 0;
       const status = recipientOnline ? 'delivered' : 'sent';
 
-      const msg = await Message.create({ toUser: toUserId, fromUser: userId, text, status });
+      const msg = await Message.create({ toUser: toUserId, fromUser: userId, text: text || '', file: file || undefined, status });
       const populated = await msg.populate('fromUser', 'name');
 
       // Deliver to recipient
