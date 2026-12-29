@@ -7,6 +7,7 @@ const ENTITY_OPTIONS = [
   { value: 'engineer', label: 'Engineers' },
   { value: 'attendance', label: 'Attendance' },
   { value: 'leave', label: 'Leaves' },
+  { value: 'payroll', label: 'Payroll' },
   { value: 'user', label: 'Accounts' },
   { value: 'group', label: 'Chat Groups' },
 ];

@@ -3,6 +3,7 @@ import axios from 'axios';
 import Navbar from '../components/Navbar';
 import ChatTab from '../components/ChatTab';
 import LeavesTab from '../components/LeavesTab';
+import PayrollTab from '../components/PayrollTab';
 import TaskKanban from '../components/TaskKanban';
 import TaskDetailModal from '../components/TaskDetailModal';
 import { OccupancyBar } from '../components/TaskList';
@@ -329,6 +330,7 @@ export default function EngineerDashboard() {
     { id: 'dashboard', label: 'My Dashboard', icon: '📊' },
     { id: 'tasks',     label: 'My Tasks',     icon: '✓' },
     { id: 'leaves',    label: 'Leave Requests', icon: '🏖' },
+    { id: 'payroll',   label: 'Payslips',       icon: '💰' },
     { id: 'chat',      label: 'Team Chat',    icon: '💬', badge: chatUnread },
   ];
 
@@ -440,6 +442,9 @@ export default function EngineerDashboard() {
 
         {/* ── Leave Requests tab ── */}
         {activeTab === 'leaves' && <LeavesTab />}
+
+        {/* ── Payslips tab ── */}
+        {activeTab === 'payroll' && <PayrollTab />}
 
         {activeTab === 'dashboard' && (
           <>

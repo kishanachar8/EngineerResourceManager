@@ -8,7 +8,7 @@ const activityLogSchema = new mongoose.Schema(
     action: { type: String, required: true }, // e.g. 'task.created', 'leave.approved'
     entityType: {
       type: String,
-      enum: ['engineer', 'task', 'attendance', 'leave', 'user', 'group'],
+      enum: ['engineer', 'task', 'attendance', 'leave', 'user', 'group', 'payroll'],
       required: true,
     },
     entityId: { type: String, default: '' },

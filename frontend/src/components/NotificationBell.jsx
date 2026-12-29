@@ -16,6 +16,8 @@ const TYPE_ICON = {
   task_comment: '💬',
   leave_requested: '🏖',
   leave_reviewed: '✅',
+  payroll_approved: '📄',
+  payroll_paid: '💰',
   system: '🔔',
 };
 

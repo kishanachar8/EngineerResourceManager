@@ -5,7 +5,7 @@ const notificationSchema = new mongoose.Schema(
     user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     type: {
       type: String,
-      enum: ['task_assigned', 'task_updated', 'task_comment', 'leave_requested', 'leave_reviewed', 'system'],
+      enum: ['task_assigned', 'task_updated', 'task_comment', 'leave_requested', 'leave_reviewed', 'payroll_approved', 'payroll_paid', 'system'],
       default: 'system',
     },
     title: { type: String, required: true, trim: true },

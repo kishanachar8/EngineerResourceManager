@@ -9,6 +9,7 @@ import TaskList, { OccupancyBar } from '../components/TaskList';
 import TaskKanban from '../components/TaskKanban';
 import TaskDetailModal from '../components/TaskDetailModal';
 import LeavesTab from '../components/LeavesTab';
+import PayrollTab from '../components/PayrollTab';
 import ActivityTab from '../components/ActivityTab';
 import ChatTab from '../components/ChatTab';
 import { useAuth } from '../context/AuthContext';
@@ -620,6 +621,7 @@ export default function ManagerDashboard() {
     { id: 'tasks',      label: 'Tasks',         icon: '✓' },
     { id: 'attendance', label: 'Attendance',    icon: '📅' },
     { id: 'leaves',     label: 'Leaves',        icon: '🏖', badge: pendingLeaves },
+    { id: 'payroll',    label: 'Payroll',       icon: '💰' },
     { id: 'accounts',   label: 'User Accounts', icon: '👤' },
     { id: 'activity',   label: 'Audit Log',     icon: '🧾' },
     { id: 'chat',       label: 'Team Chat',     icon: '💬', badge: chatUnread },
@@ -1143,6 +1145,9 @@ export default function ManagerDashboard() {
         {activeTab === 'leaves' && (
           <LeavesTab onPendingCountChange={setPendingLeaves} />
         )}
+
+        {/* ── Payroll tab ── */}
+        {activeTab === 'payroll' && <PayrollTab />}
 
         {/* ── User Accounts tab ── */}
         {activeTab === 'accounts' && (
