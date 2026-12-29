@@ -19,6 +19,7 @@ const attendanceSchema = new mongoose.Schema(
 
 // One record per engineer per day
 attendanceSchema.index({ engineer: 1, date: 1 }, { unique: true });
+attendanceSchema.index({ date: -1 });
 
 // Virtual: minutes worked (null if not checked in)
 attendanceSchema.virtual('minutesWorked').get(function () {

@@ -1,11 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import AuthAttachment from './AuthAttachment';
 
 const sid = (v) => v?._id?.toString() ?? v?.toString() ?? null;
 const fmt = (n) => (n > 99 ? '99+' : n);
 
-const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml']);
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+const QUICK_EMOJIS = ['👍', '❤️', '🎉', '😂', '🚀', '👀'];
 
 const ENG_ROLES = ['Frontend', 'Backend', 'Full-stack', 'DevOps', 'QA', 'Mobile', 'Data'];
 
@@ -38,7 +40,7 @@ function Ticks({ status, isMe }) {
 
 function FileAttachment({ file }) {
   const isImage = IMAGE_TYPES.has(file.mimeType);
-  const src = `http://localhost:5000${file.url}`;
+  const src = file.url.startsWith('http') ? file.url : file.url;
   if (isImage) {
     return (
       <div className="msg-img-wrap">
@@ -103,6 +105,13 @@ export default function ChatTab({ socket, onUnreadChange }) {
   const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef(null);
 
+  // Advanced chat state
+  const [typingUsers, setTypingUsers] = useState({}); // { userId: name }
+  const [msgSearch, setMsgSearch]     = useState('');
+  const [showSearch, setShowSearch]   = useState(false);
+  const typingTimerRef = useRef(null);
+  const isTypingRef = useRef(false);
+
   // Group form state
   const [showGroupForm, setShowGroupForm]   = useState(false);
   const [editGroup, setEditGroup]           = useState(null);
@@ -137,7 +146,12 @@ export default function ChatTab({ socket, onUnreadChange }) {
     catch (err) { console.error('fetchEngineers:', err.message); }
   }, []);
 
-  useEffect(() => { fetchGroups(); fetchUsers(); fetchEngineers(); }, [fetchGroups, fetchUsers, fetchEngineers]);
+  const fetchUnread = useCallback(async () => {
+    try { const { data } = await axios.get('/api/messages/unread'); setUnreadDms(data || {}); }
+    catch { /* silent */ }
+  }, []);
+
+  useEffect(() => { fetchGroups(); fetchUsers(); fetchEngineers(); fetchUnread(); }, [fetchGroups, fetchUsers, fetchEngineers, fetchUnread]);
 
   // Build a map: userEmail → engineer tech-role
   const engRoleMap = engineers.reduce((acc, e) => {
@@ -156,9 +170,20 @@ export default function ChatTab({ socket, onUnreadChange }) {
     const handlePresence     = ({ userId, online }) =>
       setOnlineSet((prev) => { const n = new Set(prev); online ? n.add(userId) : n.delete(userId); return n; });
 
+    const handleConnect = () => {
+      if (prevConvRef.current?.type === 'group') {
+        socket.emit('join_group', prevConvRef.current.id);
+      }
+    };
+
+    const handleDisconnect = () => {
+      setTypingUsers({});
+    };
+
     const handleNewMessage = (msg) => {
-      if (activeConv?.type === 'group' && sid(msg.groupId) === activeConv.id)
-        setMessages((prev) => [...prev, msg]);
+      if (activeConv?.type === 'group' && sid(msg.groupId) === activeConv.id) {
+        setMessages((prev) => (prev.some((m) => m._id === msg._id) ? prev : [...prev, msg]));
+      }
     };
 
     const handleNewDm = (msg) => {
@@ -167,7 +192,7 @@ export default function ChatTab({ socket, onUnreadChange }) {
       const isFromMe = fromId === myId;
       const other  = isFromMe ? toId : fromId;
       if (activeConv?.type === 'dm' && activeConv.id === other) {
-        setMessages((prev) => [...prev, msg]);
+        setMessages((prev) => (prev.some((m) => m._id === msg._id) ? prev : [...prev, msg]));
         if (!isFromMe) socket.emit('mark_read', { fromUserId: fromId });
       } else if (!isFromMe) {
         setUnreadDms((prev) => ({ ...prev, [fromId]: (prev[fromId] || 0) + 1 }));
@@ -186,20 +211,56 @@ export default function ChatTab({ socket, onUnreadChange }) {
         );
     };
 
+    const handleTyping = ({ type, targetId, fromUserId, fromName }) => {
+      if (fromUserId === myId) return;
+      const matches = (type === 'group' && activeConv?.type === 'group' && targetId === activeConv.id)
+        || (type === 'dm' && activeConv?.type === 'dm' && fromUserId === activeConv.id);
+      if (matches) setTypingUsers((prev) => ({ ...prev, [fromUserId]: fromName }));
+    };
+
+    const handleStopTyping = ({ fromUserId }) => {
+      setTypingUsers((prev) => {
+        if (!prev[fromUserId]) return prev;
+        const next = { ...prev };
+        delete next[fromUserId];
+        return next;
+      });
+    };
+
+    const handleReactions = ({ msgId, reactions }) => {
+      setMessages((prev) => prev.map((m) => (m._id === msgId ? { ...m, reactions } : m)));
+    };
+
+    const handleMsgDeleted = ({ msgId }) => {
+      setMessages((prev) => prev.filter((m) => m._id !== msgId));
+    };
+
+    socket.on('connect',           handleConnect);
+    socket.on('disconnect',        handleDisconnect);
     socket.on('online_users',      handleOnlineUsers);
     socket.on('presence_update',   handlePresence);
     socket.on('new_message',       handleNewMessage);
     socket.on('new_dm',            handleNewDm);
     socket.on('msg_status_update', handleStatusUpdate);
     socket.on('msgs_read',         handleMsgsRead);
+    socket.on('user_typing',       handleTyping);
+    socket.on('user_stop_typing',  handleStopTyping);
+    socket.on('message_reactions', handleReactions);
+    socket.on('message_deleted',   handleMsgDeleted);
 
     return () => {
+      socket.off('connect',           handleConnect);
+      socket.off('disconnect',        handleDisconnect);
       socket.off('online_users',      handleOnlineUsers);
       socket.off('presence_update',   handlePresence);
       socket.off('new_message',       handleNewMessage);
       socket.off('new_dm',            handleNewDm);
       socket.off('msg_status_update', handleStatusUpdate);
       socket.off('msgs_read',         handleMsgsRead);
+      socket.off('user_typing',       handleTyping);
+      socket.off('user_stop_typing',  handleStopTyping);
+      socket.off('message_reactions', handleReactions);
+      socket.off('message_deleted',   handleMsgDeleted);
     };
   }, [socket, activeConv, myId]);
 
@@ -214,6 +275,9 @@ export default function ChatTab({ socket, onUnreadChange }) {
     setMessages([]);
     setConvError('');
     setShowMembers(false);
+    setTypingUsers({});
+    setMsgSearch('');
+    setShowSearch(false);
     clearPendingFile();
     if (conv.type === 'dm') setUnreadDms((prev) => ({ ...prev, [conv.id]: 0 }));
     setLoadingMsgs(true);
@@ -282,8 +346,44 @@ export default function ChatTab({ socket, onUnreadChange }) {
     } else {
       socket.emit('dm_message', { toUserId: activeConv.id, text, file: fileData });
     }
+    if (isTypingRef.current) {
+      socket.emit('stop_typing', { type: activeConv.type, targetId: activeConv.id });
+      isTypingRef.current = false;
+    }
+    clearTimeout(typingTimerRef.current);
     setInput('');
     clearPendingFile();
+  };
+
+  const handleInputChange = (e) => {
+    setInput(e.target.value);
+    if (!socket || !activeConv) return;
+    if (!isTypingRef.current) {
+      isTypingRef.current = true;
+      socket.emit('typing', { type: activeConv.type, targetId: activeConv.id });
+    }
+    clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = setTimeout(() => {
+      if (isTypingRef.current) {
+        socket.emit('stop_typing', { type: activeConv.type, targetId: activeConv.id });
+        isTypingRef.current = false;
+      }
+    }, 1500);
+  };
+
+  const toggleReaction = (msgId, emoji) => {
+    if (!socket) return;
+    socket.emit('toggle_reaction', { msgId, emoji });
+  };
+
+  const deleteMessage = async (msgId) => {
+    if (!window.confirm('Delete this message?')) return;
+    try {
+      await axios.delete(`/api/messages/${msgId}`);
+      setMessages((prev) => prev.filter((m) => m._id !== msgId));
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to delete message.');
+    }
   };
 
   // ── Group management ───────────────────────────────────────────
@@ -382,7 +482,18 @@ export default function ChatTab({ socket, onUnreadChange }) {
   const canSend   = (input.trim() || pendingFile) && !isSending && !!socket;
 
   // All users including me (for avatar display in header)
-  const allUsers = [...users];
+  const allUsers = user ? [{ _id: user.id, name: user.name, email: user.email, role: user.role }, ...users] : [...users];
+
+  const visibleMessages = msgSearch.trim()
+    ? messages.filter((m) => {
+        const q = msgSearch.trim().toLowerCase();
+        return (m.text || '').toLowerCase().includes(q)
+          || (m.file?.name || '').toLowerCase().includes(q)
+          || (m.fromUser?.name || '').toLowerCase().includes(q);
+      })
+    : messages;
+
+  const typingNames = Object.values(typingUsers);
 
   return (
     <div className="chat-layout">
@@ -505,12 +616,20 @@ export default function ChatTab({ socket, onUnreadChange }) {
                     <div className="chat-header-avatar">{activeConv.name.slice(0, 1).toUpperCase()}</div>
                     {onlineSet.has(activeConv.id) && <span className="online-dot" />}
                   </div>
-                  <div>
+                  <div style={{ flex: 1 }}>
                     <div className="chat-header-name">{activeConv.name}</div>
                     <div className="chat-header-presence">
                       {onlineSet.has(activeConv.id) ? 'Online' : 'Offline'}
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    className={`btn-members-toggle ${showSearch ? 'active' : ''}`}
+                    onClick={() => { setShowSearch((s) => !s); if (showSearch) setMsgSearch(''); }}
+                    title="Search messages"
+                  >
+                    ⌕ Search
+                  </button>
                 </>
               ) : (
                 <>
@@ -537,6 +656,14 @@ export default function ChatTab({ socket, onUnreadChange }) {
                       )}
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    className={`btn-members-toggle ${showSearch ? 'active' : ''}`}
+                    onClick={() => { setShowSearch((s) => !s); if (showSearch) setMsgSearch(''); }}
+                    title="Search messages"
+                  >
+                    ⌕ Search
+                  </button>
                   {canManageGroups && activeGroupData && (
                     <button
                       className="btn-members-toggle"
@@ -549,6 +676,21 @@ export default function ChatTab({ socket, onUnreadChange }) {
                 </>
               )}
             </div>
+
+            {showSearch && (
+              <div className="chat-search-bar">
+                <input
+                  type="text"
+                  value={msgSearch}
+                  onChange={(e) => setMsgSearch(e.target.value)}
+                  placeholder="Search messages or filenames in this conversation…"
+                  autoFocus
+                />
+                {msgSearch && (
+                  <button type="button" className="link-btn" onClick={() => setMsgSearch('')}>Clear</button>
+                )}
+              </div>
+            )}
 
             {/* Members panel (collapsible) */}
             {showMembers && activeGroupData && (
@@ -585,12 +727,21 @@ export default function ChatTab({ socket, onUnreadChange }) {
                 <p className="chat-loading">Loading messages...</p>
               ) : convError ? (
                 <p className="chat-loading" style={{ color: '#c53030' }}>{convError}</p>
-              ) : messages.length === 0 ? (
-                <p className="chat-loading">No messages yet. Say hello!</p>
+              ) : visibleMessages.length === 0 ? (
+                <p className="chat-loading">{msgSearch ? 'No messages match your search.' : 'No messages yet. Say hello!'}</p>
               ) : (
-                messages.map((msg) => {
+                visibleMessages.map((msg) => {
                   const isMe       = sid(msg.fromUser) === myId;
                   const authorName = isMe ? 'You' : (msg.fromUser?.name ?? 'Unknown');
+                  const canDelete  = isMe || (activeConv.type === 'group' && canManageGroups);
+                  const groupedReactions = (msg.reactions || []).reduce((acc, r) => {
+                    if (!acc[r.emoji]) acc[r.emoji] = { emoji: r.emoji, count: 0, mine: false };
+                    acc[r.emoji].count++;
+                    if (r.user?.toString() === myId) acc[r.emoji].mine = true;
+                    return acc;
+                  }, {});
+                  const reactionList = Object.values(groupedReactions);
+
                   return (
                     <div key={msg._id} className="slack-msg">
                       <div className="slack-msg-avatar" style={isMe ? { background: '#007a5a' } : undefined}>
@@ -605,9 +756,45 @@ export default function ChatTab({ socket, onUnreadChange }) {
                           )}
                         </div>
                         {msg.text && <div className="slack-msg-text">{msg.text}</div>}
-                        {msg.file?.url && <FileAttachment file={msg.file} />}
+                        {msg.file?.url && <AuthAttachment file={msg.file} />}
+                        {reactionList.length > 0 && (
+                          <div className="msg-reactions">
+                            {reactionList.map((r) => (
+                              <button
+                                key={r.emoji}
+                                type="button"
+                                className={`reaction-pill ${r.mine ? 'mine' : ''}`}
+                                onClick={() => toggleReaction(msg._id, r.emoji)}
+                              >
+                                {r.emoji} <span>{r.count}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         {activeConv.type === 'dm' && isMe && msg.status === 'read' && msg.readAt && (
                           <div className="msg-read-time">Seen {formatTime(msg.readAt)}</div>
+                        )}
+                      </div>
+                      <div className="msg-hover-bar">
+                        {QUICK_EMOJIS.map((em) => (
+                          <button
+                            key={em}
+                            type="button"
+                            onClick={() => toggleReaction(msg._id, em)}
+                            title={`React ${em}`}
+                          >
+                            {em}
+                          </button>
+                        ))}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            className="msg-del-btn"
+                            onClick={() => deleteMessage(msg._id)}
+                            title="Delete message"
+                          >
+                            🗑
+                          </button>
                         )}
                       </div>
                     </div>
@@ -616,6 +803,17 @@ export default function ChatTab({ socket, onUnreadChange }) {
               )}
               <div ref={bottomRef} />
             </div>
+
+            {typingNames.length > 0 && (
+              <div className="chat-typing-bar">
+                <span className="typing-dots"><i /><i /><i /></span>
+                <span>
+                  {typingNames.length === 1
+                    ? `${typingNames[0]} is typing…`
+                    : `${typingNames.slice(0, 2).join(', ')} are typing…`}
+                </span>
+              </div>
+            )}
 
             {uploadError && <div className="chat-upload-error">{uploadError}</div>}
 
@@ -643,7 +841,7 @@ export default function ChatTab({ socket, onUnreadChange }) {
               <input
                 className="chat-input"
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={handleInputChange}
                 placeholder={socket ? `Message ${activeConv.name}...` : 'Connecting...'}
                 disabled={!socket || isSending}
                 autoFocus

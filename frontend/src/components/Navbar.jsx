@@ -1,9 +1,27 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
+import { useSocket } from '../context/SocketContext';
+import NotificationBell from './NotificationBell';
+import CommandPalette from './CommandPalette';
 
-export default function Navbar({ tabs = [], activeTab, onTabChange }) {
+export default function Navbar({ tabs = [], activeTab, onTabChange, onSelectResult }) {
   const { user, logout } = useAuth();
+  const { theme, toggleTheme } = useTheme();
+  const { socket } = useSocket();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const initials = user?.name
     ?.split(' ')
@@ -33,10 +51,19 @@ export default function Navbar({ tabs = [], activeTab, onTabChange }) {
           <span />
         </button>
         <span className="mobile-topbar-brand">ERM</span>
-        {chatBadge > 0 && (
-          <span className="tab-unread-badge">{chatBadge > 99 ? '99+' : chatBadge}</span>
-        )}
-        <div className="mobile-topbar-user">
+        <div className="mobile-topbar-actions">
+          <button
+            type="button"
+            className="sb-icon-btn"
+            onClick={() => setCmdOpen(true)}
+            title="Search (Ctrl+K)"
+          >
+            ⌕
+          </button>
+          <NotificationBell socket={socket} onNavigate={handleTabChange} />
+          {chatBadge > 0 && (
+            <span className="tab-unread-badge">{chatBadge > 99 ? '99+' : chatBadge}</span>
+          )}
           <div className="sidebar-avatar" style={{ width: 30, height: 30, fontSize: '0.7rem' }}>
             {initials}
           </div>
@@ -59,6 +86,18 @@ export default function Navbar({ tabs = [], activeTab, onTabChange }) {
           <div className="sidebar-brand-sub">Workspace</div>
         </div>
 
+        {/* Quick Search Trigger */}
+        <div className="sidebar-quick-bar">
+          <button
+            type="button"
+            className="sidebar-search-btn"
+            onClick={() => setCmdOpen(true)}
+          >
+            <span>⌕ Search…</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+        </div>
+
         {/* Navigation */}
         <nav className="sidebar-nav">
           <div className="sidebar-section-label">Navigation</div>
@@ -79,6 +118,20 @@ export default function Navbar({ tabs = [], activeTab, onTabChange }) {
           ))}
         </nav>
 
+        {/* Utility controls */}
+        <div className="sidebar-utils">
+          <NotificationBell socket={socket} onNavigate={handleTabChange} />
+          <button
+            type="button"
+            className="sb-icon-btn"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            aria-label="Toggle theme"
+          >
+            {theme === 'dark' ? '☀️' : '🌙'}
+          </button>
+        </div>
+
         {/* User footer */}
         <div className="sidebar-footer">
           <div className="sidebar-user">
@@ -93,6 +146,15 @@ export default function Navbar({ tabs = [], activeTab, onTabChange }) {
           </button>
         </div>
       </aside>
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        tabs={tabs}
+        onTabChange={handleTabChange}
+        onToggleTheme={toggleTheme}
+        onSelectResult={onSelectResult}
+      />
     </>
   );
 }

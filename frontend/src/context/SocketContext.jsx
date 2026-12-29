@@ -14,10 +14,11 @@ export function SocketProvider({ children }) {
       return;
     }
     const token = localStorage.getItem('erm_token');
-    const newSocket = io('http://localhost:5000', {
+    const url = import.meta.env.VITE_API_URL || window.location.origin;
+    const newSocket = io(url, {
       auth: { token },
       reconnection: true,
-      reconnectionAttempts: 5,
+      reconnectionAttempts: 8,
       reconnectionDelay: 1000,
     });
     setSocket(newSocket);

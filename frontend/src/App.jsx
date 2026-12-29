@@ -1,9 +1,14 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SocketProvider } from './context/SocketContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { ToastProvider } from './context/ToastContext';
+import ErrorBoundary from './components/ErrorBoundary';
 import LoginPage from './pages/LoginPage';
-import ManagerDashboard from './pages/ManagerDashboard';
-import EngineerDashboard from './pages/EngineerDashboard';
+
+const ManagerDashboard = lazy(() => import('./pages/ManagerDashboard'));
+const EngineerDashboard = lazy(() => import('./pages/EngineerDashboard'));
 
 function ProtectedRoute({ children }) {
   const { user, loading } = useAuth();
@@ -14,8 +19,11 @@ function ProtectedRoute({ children }) {
 
 function RoleRouter() {
   const { user } = useAuth();
-  if (user?.role === 'engineer') return <EngineerDashboard />;
-  return <ManagerDashboard />; // admin and manager share the same dashboard
+  return (
+    <Suspense fallback={<div className="loading-screen">Loading workspace...</div>}>
+      {user?.role === 'engineer' ? <EngineerDashboard /> : <ManagerDashboard />}
+    </Suspense>
+  );
 }
 
 function AppRoutes() {
@@ -36,12 +44,18 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <SocketProvider>
-        <BrowserRouter>
-          <AppRoutes />
-        </BrowserRouter>
-      </SocketProvider>
-    </AuthProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <ToastProvider>
+          <AuthProvider>
+            <SocketProvider>
+              <BrowserRouter>
+                <AppRoutes />
+              </BrowserRouter>
+            </SocketProvider>
+          </AuthProvider>
+        </ToastProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }

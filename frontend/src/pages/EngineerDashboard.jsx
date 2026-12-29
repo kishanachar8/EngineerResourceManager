@@ -2,9 +2,13 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import axios from 'axios';
 import Navbar from '../components/Navbar';
 import ChatTab from '../components/ChatTab';
-import TaskList, { OccupancyBar } from '../components/TaskList';
+import LeavesTab from '../components/LeavesTab';
+import TaskKanban from '../components/TaskKanban';
+import TaskDetailModal from '../components/TaskDetailModal';
+import { OccupancyBar } from '../components/TaskList';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
+import { useToast } from '../context/ToastContext';
 
 function fmtDuration(from, to) {
   if (!from) return '—';
@@ -44,6 +48,7 @@ const ATT_BADGE_CLASS = {
 export default function EngineerDashboard() {
   const { user } = useAuth();
   const { socket } = useSocket();
+  const toast = useToast();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [chatUnread, setChatUnread] = useState(0);
   const [profile, setProfile] = useState(null);
@@ -69,9 +74,11 @@ export default function EngineerDashboard() {
   // ── My Tasks state ─────────────────────────────────────────────
   const [myTasks, setMyTasks] = useState([]);
   const [taskFilter, setTaskFilter] = useState('All');
+  const [taskView, setTaskView] = useState('kanban');
   const [taskLoading, setTaskLoading] = useState(false);
   const [taskError, setTaskError] = useState('');
   const [updatingTaskId, setUpdatingTaskId] = useState(null);
+  const [selectedTask, setSelectedTask] = useState(null);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -211,20 +218,59 @@ export default function EngineerDashboard() {
     if (activeTab === 'tasks') fetchMyTasks();
   }, [activeTab, fetchMyTasks]);
 
+  // Real-time task sync so cards assigned/updated by managers appear live
+  useEffect(() => {
+    if (!socket || !profile?._id) return;
+    const isMine = (t) => (t.assignedTo?._id || t.assignedTo) === profile._id;
+    const onCreated = (task) => {
+      if (!isMine(task)) return;
+      setMyTasks((prev) => (prev.some((t) => t._id === task._id) ? prev : [task, ...prev]));
+      toast.info(`New ticket assigned: ${task.ticketNumber}`);
+    };
+    const onUpdated = (task) => {
+      setMyTasks((prev) => {
+        const exists = prev.some((t) => t._id === task._id);
+        if (isMine(task)) {
+          return exists ? prev.map((t) => (t._id === task._id ? task : t)) : [task, ...prev];
+        }
+        return exists ? prev.filter((t) => t._id !== task._id) : prev;
+      });
+      setSelectedTask((cur) => (cur && cur._id === task._id ? (isMine(task) ? task : null) : cur));
+    };
+    const onDeleted = ({ taskId }) => {
+      setMyTasks((prev) => prev.filter((t) => t._id !== taskId));
+      setSelectedTask((cur) => (cur && cur._id === taskId ? null : cur));
+    };
+    socket.on('task_created', onCreated);
+    socket.on('task_updated', onUpdated);
+    socket.on('task_deleted', onDeleted);
+    return () => {
+      socket.off('task_created', onCreated);
+      socket.off('task_updated', onUpdated);
+      socket.off('task_deleted', onDeleted);
+    };
+  }, [socket, profile?._id, toast]);
+
   const handleStatusChange = async (task, newStatus) => {
     setUpdatingTaskId(task._id);
+    setMyTasks((prev) => prev.map((t) => (t._id === task._id ? { ...t, status: newStatus } : t)));
     try {
-      await axios.put(`/api/tasks/${task._id}`, { status: newStatus });
-      setMyTasks((prev) =>
-        prev.map((t) => t._id === task._id ? { ...t, status: newStatus } : t)
-      );
+      const { data } = await axios.put(`/api/tasks/${task._id}`, { status: newStatus });
+      setMyTasks((prev) => prev.map((t) => (t._id === task._id ? data : t)));
+      toast.success(`${task.ticketNumber} → ${newStatus}`);
     } catch (err) {
+      setMyTasks((prev) => prev.map((t) => (t._id === task._id ? task : t)));
+      toast.error(err.response?.data?.message || 'Failed to update status.');
       setTaskError(err.response?.data?.message || 'Failed to update status.');
       setTimeout(() => setTaskError(''), 3000);
     } finally {
       setUpdatingTaskId(null);
     }
   };
+
+  const handleTaskUpdatedFromModal = useCallback((updated) => {
+    setMyTasks((prev) => prev.map((t) => (t._id === updated._id ? updated : t)));
+  }, []);
 
   const myOccupancy = myTasks
     .filter((t) => t.status !== 'Done')
@@ -254,6 +300,22 @@ export default function EngineerDashboard() {
     }
   };
 
+  const handleCommandSelect = useCallback(async ({ type, item }) => {
+    if (type === 'task') {
+      setActiveTab('tasks');
+      try {
+        const { data } = await axios.get(`/api/tasks/${item._id}`);
+        setSelectedTask(data);
+      } catch {
+        // fallback
+      }
+    } else if (type === 'engineer') {
+      setActiveTab('dashboard');
+    } else if (type === 'group') {
+      setActiveTab('chat');
+    }
+  }, []);
+
   if (loading) {
     return (
       <div className="dashboard">
@@ -266,12 +328,13 @@ export default function EngineerDashboard() {
   const tabs = [
     { id: 'dashboard', label: 'My Dashboard', icon: '📊' },
     { id: 'tasks',     label: 'My Tasks',     icon: '✓' },
+    { id: 'leaves',    label: 'Leave Requests', icon: '🏖' },
     { id: 'chat',      label: 'Team Chat',    icon: '💬', badge: chatUnread },
   ];
 
   return (
     <div className="dashboard">
-      <Navbar tabs={tabs} activeTab={activeTab} onTabChange={setActiveTab} />
+      <Navbar tabs={tabs} activeTab={activeTab} onTabChange={setActiveTab} onSelectResult={handleCommandSelect} />
       <div className="dashboard-body">
         {/* Always mounted so socket listeners stay alive */}
         <div className={`card chat-card${activeTab !== 'chat' ? ' chat-hidden' : ''}`}>
@@ -299,15 +362,46 @@ export default function EngineerDashboard() {
               </div>
             )}
             <div className="card">
-              <h2>My Tasks ({myTasks.length})</h2>
-              <div className="filter-row" style={{ padding: '0.75rem 1.25rem 0' }}>
-                {['All', 'Todo', 'In Progress', 'In Review', 'Done', 'Blocked'].map((f) => (
-                  <button key={f} className={`filter-btn ${taskFilter === f ? 'active' : ''}`} onClick={() => setTaskFilter(f)}>
-                    {f}<span className="filter-count">{f === 'All' ? myTasks.length : myTasks.filter((t) => t.status === f).length}</span>
+              <div className="card-head-inline">
+                <h2>My Tasks ({myTasks.length})</h2>
+                <div className="view-toggle">
+                  <button
+                    type="button"
+                    className={`view-toggle-btn ${taskView === 'kanban' ? 'active' : ''}`}
+                    onClick={() => setTaskView('kanban')}
+                  >
+                    ▦ Board
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    className={`view-toggle-btn ${taskView === 'table' ? 'active' : ''}`}
+                    onClick={() => setTaskView('table')}
+                  >
+                    ≡ Table
+                  </button>
+                </div>
               </div>
-              {taskLoading ? <p className="state-message">Loading tasks...</p> : filteredMyTasks.length === 0 ? (
+              {taskView === 'table' && (
+                <div className="filter-row" style={{ padding: '0.75rem 0 0' }}>
+                  {['All', 'Todo', 'In Progress', 'In Review', 'Done', 'Blocked'].map((f) => (
+                    <button key={f} className={`filter-btn ${taskFilter === f ? 'active' : ''}`} onClick={() => setTaskFilter(f)}>
+                      {f}<span className="filter-count">{f === 'All' ? myTasks.length : myTasks.filter((t) => t.status === f).length}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {taskLoading ? (
+                <p className="state-message">Loading tasks...</p>
+              ) : taskView === 'kanban' ? (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <TaskKanban
+                    tasks={myTasks}
+                    onStatusChange={handleStatusChange}
+                    onOpenTask={(t) => setSelectedTask(t)}
+                    showEngineer={false}
+                  />
+                </div>
+              ) : filteredMyTasks.length === 0 ? (
                 <p className="state-message">No tasks found.</p>
               ) : (
                 <div className="table-wrapper" style={{ marginTop: '0.5rem' }}>
@@ -315,7 +409,7 @@ export default function EngineerDashboard() {
                     <thead><tr><th>Ticket</th><th>Title</th><th>Priority</th><th>Load</th><th>Due</th><th>Status</th></tr></thead>
                     <tbody>
                       {filteredMyTasks.map((task) => (
-                        <tr key={task._id}>
+                        <tr key={task._id} className="row-clickable" onClick={() => setSelectedTask(task)}>
                           <td><span className="ticket-badge">{task.ticketNumber}</span></td>
                           <td>
                             <div className="task-title">{task.title}</div>
@@ -323,10 +417,10 @@ export default function EngineerDashboard() {
                           </td>
                           <td><span className={`priority-badge priority-${task.priority.toLowerCase()}`}>{task.priority}</span></td>
                           <td><span className="load-badge">{task.estimatedLoad}%</span></td>
-                          <td style={{ whiteSpace: 'nowrap', color: '#718096', fontSize: '0.82rem' }}>
-                            {task.dueDate ? new Date(task.dueDate).toLocaleDateString() : <span style={{ color: '#a0aec0' }}>—</span>}
+                          <td style={{ whiteSpace: 'nowrap', color: 'var(--text-2)', fontSize: '0.82rem' }}>
+                            {task.dueDate ? new Date(task.dueDate).toLocaleDateString() : <span style={{ color: 'var(--text-3)' }}>—</span>}
                           </td>
-                          <td>
+                          <td onClick={(e) => e.stopPropagation()}>
                             <select className="status-select" value={task.status} disabled={updatingTaskId === task._id}
                               onChange={(e) => handleStatusChange(task, e.target.value)}>
                               {['Todo', 'In Progress', 'In Review', 'Done', 'Blocked'].map((s) => (
@@ -343,6 +437,9 @@ export default function EngineerDashboard() {
             </div>
           </>
         )}
+
+        {/* ── Leave Requests tab ── */}
+        {activeTab === 'leaves' && <LeavesTab />}
 
         {activeTab === 'dashboard' && (
           <>
@@ -618,6 +715,16 @@ export default function EngineerDashboard() {
           </>
         )}
       </div>
+
+      {selectedTask && (
+        <TaskDetailModal
+          task={selectedTask}
+          socket={socket}
+          canManage={false}
+          onClose={() => setSelectedTask(null)}
+          onTaskUpdated={handleTaskUpdatedFromModal}
+        />
+      )}
     </div>
   );
 }

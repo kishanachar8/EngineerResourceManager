@@ -1,34 +1,21 @@
 const express = require('express');
-const router = express.Router();
-const multer = require('multer');
-const path = require('path');
+const crypto = require('crypto');
 const fs = require('fs');
+const multer = require('multer');
+const router = express.Router();
 const { authenticate } = require('../middleware/auth');
+const { UPLOADS_DIR, ensureUploadsDir } = require('../utils/files');
+const { MIME_TO_EXT, verifyFileSignature } = require('../utils/fileMagic');
 
-const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
-if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+ensureUploadsDir();
 
-const ALLOWED_MIME = new Set([
-  'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml',
-  'application/pdf',
-  'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.ms-excel',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.ms-powerpoint',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  'text/plain', 'text/csv',
-  'application/zip', 'application/x-zip-compressed',
-  'video/mp4', 'video/webm',
-  'audio/mpeg', 'audio/wav', 'audio/ogg',
-]);
+const ALLOWED_MIME = new Set(Object.keys(MIME_TO_EXT));
 
 const storage = multer.diskStorage({
   destination: UPLOADS_DIR,
   filename: (req, file, cb) => {
-    const unique = `${Date.now()}-${Math.round(Math.random() * 1e6)}`;
-    const ext = path.extname(file.originalname);
-    cb(null, `${unique}${ext}`);
+    const ext = MIME_TO_EXT[file.mimetype] || '';
+    cb(null, `${crypto.randomUUID()}${ext}`);
   },
 });
 
@@ -44,13 +31,32 @@ const upload = multer({
   },
 });
 
-router.post('/', authenticate, upload.single('file'), (req, res) => {
-  if (!req.file) return res.status(400).json({ message: 'No file uploaded.' });
-  res.json({
-    url:      `/uploads/${req.file.filename}`,
-    name:     req.file.originalname,
-    mimeType: req.file.mimetype,
-    size:     req.file.size,
+router.post('/', authenticate, (req, res) => {
+  upload.single('file')(req, res, (err) => {
+    if (err) {
+      const msg = err.code === 'LIMIT_FILE_SIZE'
+        ? 'File is too large. Maximum size is 25 MB.'
+        : err.message || 'Upload failed.';
+      return res.status(400).json({ message: msg });
+    }
+    if (!req.file) return res.status(400).json({ message: 'No file uploaded.' });
+
+    // Verify file magic bytes match the claimed MIME type
+    if (!verifyFileSignature(req.file.path, req.file.mimetype)) {
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch {
+        // ignore cleanup error
+      }
+      return res.status(400).json({ message: 'File content does not match the declared file type.' });
+    }
+
+    res.json({
+      url: `/api/files/${req.file.filename}`,
+      name: String(req.file.originalname || 'attachment').slice(0, 200),
+      mimeType: req.file.mimetype,
+      size: req.file.size,
+    });
   });
 });
 

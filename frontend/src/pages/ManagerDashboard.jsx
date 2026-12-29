@@ -1,13 +1,21 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import Navbar from '../components/Navbar';
+import OverviewTab from '../components/OverviewTab';
 import EngineerForm from '../components/EngineerForm';
 import EngineerList from '../components/EngineerList';
 import TaskForm, { EMPTY_FORM as EMPTY_TASK_FORM } from '../components/TaskForm';
 import TaskList, { OccupancyBar } from '../components/TaskList';
+import TaskKanban from '../components/TaskKanban';
+import TaskDetailModal from '../components/TaskDetailModal';
+import LeavesTab from '../components/LeavesTab';
+import ActivityTab from '../components/ActivityTab';
 import ChatTab from '../components/ChatTab';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
+import { useToast } from '../context/ToastContext';
+import { exportToCsv } from '../utils/csv';
+import { ISSUE_TYPES, getInitials, getAvatarColor } from '../utils/ticketMeta';
 
 function fmtDuration(from, to) {
   if (!from) return '—';
@@ -34,9 +42,11 @@ const buildPayload = (form) => ({
 export default function ManagerDashboard() {
   const { user, createAccount } = useAuth();
   const { socket } = useSocket();
+  const toast = useToast();
   const isAdmin = user?.role === 'admin';
   const [chatUnread, setChatUnread] = useState(0);
-  const [activeTab, setActiveTab] = useState('engineers');
+  const [pendingLeaves, setPendingLeaves] = useState(0);
+  const [activeTab, setActiveTab] = useState('overview');
 
   // ── Engineers tab state ────────────────────────────────────────
   const [engineers, setEngineers] = useState([]);
@@ -44,6 +54,7 @@ export default function ManagerDashboard() {
   const [editingId, setEditingId] = useState(null);
   const [engLoading, setEngLoading] = useState(false);
   const [filter, setFilter] = useState('All');
+  const [engSearch, setEngSearch] = useState('');
 
   // ── Accounts tab state ─────────────────────────────────────────
   const [users, setUsers] = useState([]);
@@ -56,33 +67,54 @@ export default function ManagerDashboard() {
   const [tasks, setTasks] = useState([]);
   const [occupancy, setOccupancy] = useState([]);
   const [taskForm, setTaskForm] = useState(EMPTY_TASK_FORM);
+  const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState(null);
+  const [editingTaskMeta, setEditingTaskMeta] = useState({ load: 0, assignee: '' });
+  const [taskFilter, setTaskFilter] = useState('All');
+  const [taskPriorityFilter, setTaskPriorityFilter] = useState('All');
+  const [taskTypeFilter, setTaskTypeFilter] = useState('All');
+  const [taskAssigneeFilter, setTaskAssigneeFilter] = useState('All'); // 'All' | 'unassigned' | engId
+  const [taskSearch, setTaskSearch] = useState('');
+  const [taskView, setTaskView] = useState('kanban'); // 'table' | 'kanban'
+  const [taskGroupBy, setTaskGroupBy] = useState('status'); // 'status' | 'assignee'
+  const [taskLoading, setTaskLoading] = useState(false);
+  const [selectedTask, setSelectedTask] = useState(null);
 
   // ── Attendance tab state ───────────────────────────────────────
-  const [attBoard, setAttBoard] = useState([]);       // today's board
-  const [attHistory, setAttHistory] = useState([]);   // filtered history
+  const [attBoard, setAttBoard] = useState([]);
+  const [attHistory, setAttHistory] = useState([]);
   const [attLoading, setAttLoading] = useState(false);
   const [attFrom, setAttFrom] = useState('');
   const [attTo, setAttTo] = useState('');
   const [attEngFilter, setAttEngFilter] = useState('');
-  const [, forceTickAtt] = useState(0);               // minute-tick for live timers
+  const [, forceTickAtt] = useState(0);
   const attTickRef = useRef(null);
-  const [taskFilter, setTaskFilter] = useState('All');
-  const [taskLoading, setTaskLoading] = useState(false);
 
-  // ── Shared alerts ──────────────────────────────────────────────
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
+  const notify = (msg) => toast.success(msg);
+  const showError = (msg) => toast.error(msg);
 
-  const notify = (msg) => {
-    setSuccess(msg);
-    setTimeout(() => setSuccess(''), 3000);
-  };
+  // ── Fetch pending leave badge on mount ─────────────────────────
+  const fetchPendingLeavesCount = useCallback(async () => {
+    try {
+      const { data } = await axios.get('/api/leaves/pending-count');
+      setPendingLeaves(data.count || 0);
+    } catch {
+      // silent
+    }
+  }, []);
 
-  const showError = (msg) => {
-    setError(msg);
-    setTimeout(() => setError(''), 4000);
-  };
+  useEffect(() => {
+    fetchPendingLeavesCount();
+  }, [fetchPendingLeavesCount]);
+
+  useEffect(() => {
+    if (!socket) return;
+    const onNotif = (n) => {
+      if (n.type === 'leave_requested') fetchPendingLeavesCount();
+    };
+    socket.on('new_notification', onNotif);
+    return () => socket.off('new_notification', onNotif);
+  }, [socket, fetchPendingLeavesCount]);
 
   // ── Engineers ──────────────────────────────────────────────────
   const fetchEngineers = useCallback(async () => {
@@ -101,7 +133,6 @@ export default function ManagerDashboard() {
 
   const handleEngSubmit = async (e) => {
     e.preventDefault();
-    setError('');
     try {
       if (editingId) {
         await axios.put(`/api/engineers/${editingId}`, buildPayload(formData));
@@ -138,15 +169,31 @@ export default function ManagerDashboard() {
       await axios.delete(`/api/engineers/${id}`);
       notify('Engineer removed.');
       fetchEngineers();
-    } catch {
-      showError('Failed to remove engineer.');
+    } catch (err) {
+      if (err.response?.status === 409) {
+        showError(err.response.data.message);
+      } else {
+        showError('Failed to remove engineer.');
+      }
     }
   };
 
   const handleEngCancel = () => {
     setEditingId(null);
     setFormData(EMPTY_ENG_FORM);
-    setError('');
+  };
+
+  const exportEngineers = () => {
+    exportToCsv('engineers-roster.csv', [
+      { label: 'Name', get: (e) => e.name },
+      { label: 'Email', get: (e) => e.email },
+      { label: 'Role', get: (e) => e.role },
+      { label: 'Experience (yrs)', get: (e) => e.experience },
+      { label: 'Status', get: (e) => e.status },
+      { label: 'Project', get: (e) => e.project || '' },
+      { label: 'Skills', get: (e) => (e.skills || []).join('; ') },
+    ], filteredEngineers);
+    notify('Exported engineers roster CSV.');
   };
 
   const stats = {
@@ -161,7 +208,20 @@ export default function ManagerDashboard() {
     return acc;
   }, {});
 
-  const filtered = filter === 'All' ? engineers : engineers.filter((e) => e.status === filter);
+  const filteredEngineers = engineers.filter((e) => {
+    if (filter !== 'All' && e.status !== filter) return false;
+    if (engSearch.trim()) {
+      const q = engSearch.trim().toLowerCase();
+      return (
+        e.name.toLowerCase().includes(q)
+        || e.email.toLowerCase().includes(q)
+        || e.role.toLowerCase().includes(q)
+        || (e.project || '').toLowerCase().includes(q)
+        || (e.skills || []).some((s) => s.toLowerCase().includes(q))
+      );
+    }
+    return true;
+  });
 
   // ── Tasks ─────────────────────────────────────────────────────
   const fetchTasks = useCallback(async () => {
@@ -184,64 +244,244 @@ export default function ManagerDashboard() {
     if (activeTab === 'tasks') fetchTasks();
   }, [activeTab, fetchTasks]);
 
+  const refreshOccupancy = useCallback(async () => {
+    try {
+      const { data } = await axios.get('/api/tasks/occupancy');
+      setOccupancy(data);
+    } catch {
+      // silent
+    }
+  }, []);
+
+  // Real-time task sync via Socket.IO
+  useEffect(() => {
+    if (!socket) return;
+    const onCreated = (task) => {
+      setTasks((prev) => (prev.some((t) => t._id === task._id) ? prev : [task, ...prev]));
+      refreshOccupancy();
+    };
+    const onUpdated = (task) => {
+      setTasks((prev) => prev.map((t) => (t._id === task._id ? task : t)));
+      setSelectedTask((cur) => (cur && cur._id === task._id ? task : cur));
+      refreshOccupancy();
+    };
+    const onDeleted = ({ taskId }) => {
+      setTasks((prev) => prev.filter((t) => t._id !== taskId));
+      setSelectedTask((cur) => (cur && cur._id === taskId ? null : cur));
+      refreshOccupancy();
+    };
+    socket.on('task_created', onCreated);
+    socket.on('task_updated', onUpdated);
+    socket.on('task_deleted', onDeleted);
+    return () => {
+      socket.off('task_created', onCreated);
+      socket.off('task_updated', onUpdated);
+      socket.off('task_deleted', onDeleted);
+    };
+  }, [socket, refreshOccupancy]);
+
+  const openCreateTicket = () => {
+    setEditingTaskId(null);
+    setEditingTaskMeta({ load: 0, assignee: '' });
+    setTaskForm({
+      ...EMPTY_TASK_FORM,
+      assignedTo: taskAssigneeFilter !== 'All' && taskAssigneeFilter !== 'unassigned' ? taskAssigneeFilter : '',
+    });
+    setTaskModalOpen(true);
+  };
+
   const handleTaskSubmit = async (e) => {
     e.preventDefault();
-    setError('');
     try {
       const payload = {
         ...taskForm,
-        estimatedLoad: Number(taskForm.estimatedLoad),
-        dueDate: taskForm.dueDate || undefined,
+        assignedTo: taskForm.assignedTo || null,
+        estimatedLoad: Number(taskForm.estimatedLoad) || 15,
+        storyPoints: taskForm.storyPoints === '' || taskForm.storyPoints === null ? null : Number(taskForm.storyPoints),
+        dueDate: taskForm.dueDate || null,
+        labels: (taskForm.labels || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        requiredSkills: (taskForm.requiredSkills || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
       };
       if (editingTaskId) {
-        await axios.put(`/api/tasks/${editingTaskId}`, payload);
-        notify('Task updated.');
+        const { data } = await axios.put(`/api/tasks/${editingTaskId}`, payload);
+        setTasks((prev) => prev.map((t) => (t._id === data._id ? data : t)));
+        notify(`Updated ${data.ticketNumber}.`);
       } else {
-        await axios.post('/api/tasks', payload);
-        notify('Task assigned.');
+        const { data } = await axios.post('/api/tasks', payload);
+        setTasks((prev) => (prev.some((t) => t._id === data._id) ? prev : [data, ...prev]));
+        notify(
+          data.assignedTo?.name
+            ? `${data.ticketNumber} assigned to ${data.assignedTo.name}.`
+            : `${data.ticketNumber} created in backlog.`
+        );
       }
       setTaskForm(EMPTY_TASK_FORM);
       setEditingTaskId(null);
-      fetchTasks();
+      setEditingTaskMeta({ load: 0, assignee: '' });
+      setTaskModalOpen(false);
+      refreshOccupancy();
     } catch (err) {
       showError(err.response?.data?.message || 'An error occurred.');
     }
   };
 
+  const handleQuickCreate = async (draft) => {
+    try {
+      const { data } = await axios.post('/api/tasks', draft);
+      setTasks((prev) => (prev.some((t) => t._id === data._id) ? prev : [data, ...prev]));
+      refreshOccupancy();
+      notify(
+        data.assignedTo?.name
+          ? `${data.ticketNumber} assigned to ${data.assignedTo.name}.`
+          : `${data.ticketNumber} added to ${data.status}.`
+      );
+    } catch (err) {
+      showError(err.response?.data?.message || 'Could not create card.');
+      throw err;
+    }
+  };
+
   const handleTaskEdit = (task) => {
     setEditingTaskId(task._id);
+    setEditingTaskMeta({ load: task.estimatedLoad, assignee: task.assignedTo?._id || '' });
     setTaskForm({
       title: task.title,
       description: task.description || '',
+      issueType: task.issueType || 'Task',
       assignedTo: task.assignedTo?._id || '',
       priority: task.priority,
       estimatedLoad: task.estimatedLoad,
+      storyPoints: task.storyPoints ?? '',
       dueDate: task.dueDate ? task.dueDate.slice(0, 10) : '',
       status: task.status,
+      labels: (task.labels || []).join(', '),
+      requiredSkills: (task.requiredSkills || []).join(', '),
     });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setTaskModalOpen(true);
   };
 
   const handleTaskDelete = async (id) => {
-    if (!window.confirm('Delete this task?')) return;
+    if (!window.confirm('Delete this ticket?')) return;
     try {
       await axios.delete(`/api/tasks/${id}`);
-      notify('Task deleted.');
-      fetchTasks();
+      setTasks((prev) => prev.filter((t) => t._id !== id));
+      refreshOccupancy();
+      notify('Ticket deleted.');
     } catch {
-      showError('Failed to delete task.');
+      showError('Failed to delete ticket.');
+    }
+  };
+
+  const handleTaskStatusMove = async (task, newStatus) => {
+    setTasks((prev) => prev.map((t) => (t._id === task._id ? { ...t, status: newStatus } : t)));
+    try {
+      const { data } = await axios.put(`/api/tasks/${task._id}`, { status: newStatus });
+      setTasks((prev) => prev.map((t) => (t._id === task._id ? data : t)));
+      refreshOccupancy();
+      notify(`${task.ticketNumber} → ${newStatus}`);
+    } catch (err) {
+      setTasks((prev) => prev.map((t) => (t._id === task._id ? task : t)));
+      showError(err.response?.data?.message || 'Could not move ticket.');
+    }
+  };
+
+  const handleTaskQuickAssign = async (task, newEngineerId) => {
+    const targetEng = newEngineerId ? engineers.find((e) => e._id === newEngineerId) : null;
+    const prevTasks = tasks;
+    setTasks((prev) =>
+      prev.map((t) =>
+        t._id === task._id ? { ...t, assignedTo: targetEng || null } : t
+      )
+    );
+    try {
+      const { data } = await axios.put(`/api/tasks/${task._id}`, {
+        assignedTo: newEngineerId || null,
+      });
+      setTasks((prev) => prev.map((t) => (t._id === task._id ? data : t)));
+      refreshOccupancy();
+      notify(
+        targetEng
+          ? `${task.ticketNumber} assigned to ${targetEng.name}`
+          : `${task.ticketNumber} moved to Unassigned`
+      );
+    } catch (err) {
+      setTasks(prevTasks);
+      showError(err.response?.data?.message || 'Could not reassign ticket.');
+    }
+  };
+
+  const handleTaskQuickPriority = async (task, newPriority) => {
+    setTasks((prev) => prev.map((t) => (t._id === task._id ? { ...t, priority: newPriority } : t)));
+    try {
+      const { data } = await axios.put(`/api/tasks/${task._id}`, { priority: newPriority });
+      setTasks((prev) => prev.map((t) => (t._id === task._id ? data : t)));
+      notify(`${task.ticketNumber} priority → ${newPriority}`);
+    } catch (err) {
+      setTasks((prev) => prev.map((t) => (t._id === task._id ? task : t)));
+      showError(err.response?.data?.message || 'Could not update priority.');
     }
   };
 
   const handleTaskCancel = () => {
+    setTaskModalOpen(false);
     setEditingTaskId(null);
+    setEditingTaskMeta({ load: 0, assignee: '' });
     setTaskForm(EMPTY_TASK_FORM);
-    setError('');
   };
 
-  const filteredTasks = taskFilter === 'All'
-    ? tasks
-    : tasks.filter((t) => t.status === taskFilter);
+  const handleTaskUpdatedFromModal = useCallback((updated) => {
+    setTasks((prev) => prev.map((t) => (t._id === updated._id ? updated : t)));
+    refreshOccupancy();
+  }, [refreshOccupancy]);
+
+  const exportTasks = () => {
+    exportToCsv('tasks-report.csv', [
+      { label: 'Ticket', get: (t) => t.ticketNumber },
+      { label: 'Type', get: (t) => t.issueType || 'Task' },
+      { label: 'Title', get: (t) => t.title },
+      { label: 'Assignee', get: (t) => t.assignedTo?.name || 'Unassigned' },
+      { label: 'Role', get: (t) => t.assignedTo?.role || '' },
+      { label: 'Status', get: (t) => t.status },
+      { label: 'Priority', get: (t) => t.priority },
+      { label: 'Load (%)', get: (t) => t.estimatedLoad },
+      { label: 'Points', get: (t) => t.storyPoints ?? '' },
+      { label: 'Labels', get: (t) => (t.labels || []).join('; ') },
+      { label: 'Due Date', get: (t) => (t.dueDate ? t.dueDate.slice(0, 10) : '') },
+      { label: 'Skills', get: (t) => (t.requiredSkills || []).join('; ') },
+    ], filteredTasks);
+    notify('Exported tasks CSV.');
+  };
+
+  const unassignedCount = tasks.filter((t) => !t.assignedTo?._id && !t.assignedTo).length;
+
+  const filteredTasks = tasks.filter((t) => {
+    if (taskFilter !== 'All' && t.status !== taskFilter) return false;
+    if (taskPriorityFilter !== 'All' && t.priority !== taskPriorityFilter) return false;
+    if (taskTypeFilter !== 'All' && (t.issueType || 'Task') !== taskTypeFilter) return false;
+    if (taskAssigneeFilter === 'unassigned') {
+      if (t.assignedTo?._id || t.assignedTo) return false;
+    } else if (taskAssigneeFilter !== 'All') {
+      const aid = t.assignedTo?._id || t.assignedTo;
+      if (aid !== taskAssigneeFilter) return false;
+    }
+    if (taskSearch.trim()) {
+      const q = taskSearch.trim().toLowerCase();
+      return (
+        t.title.toLowerCase().includes(q)
+        || (t.ticketNumber || '').toLowerCase().includes(q)
+        || (t.assignedTo?.name || '').toLowerCase().includes(q)
+        || (t.labels || []).some((l) => l.toLowerCase().includes(q))
+        || (t.requiredSkills || []).some((s) => s.toLowerCase().includes(q))
+      );
+    }
+    return true;
+  });
 
   // ── User Accounts ──────────────────────────────────────────────
   const fetchUsers = useCallback(async () => {
@@ -262,7 +502,6 @@ export default function ManagerDashboard() {
 
   const handleCreateAccount = async (e) => {
     e.preventDefault();
-    setError('');
     try {
       await createAccount(accForm);
       notify(`Account created for ${accForm.name}.`);
@@ -316,7 +555,7 @@ export default function ManagerDashboard() {
     try {
       const params = new URLSearchParams();
       if (attFrom) params.set('from', attFrom);
-      if (attTo)   params.set('to',   attTo);
+      if (attTo) params.set('to', attTo);
       if (attEngFilter) params.set('engineerId', attEngFilter);
       const { data } = await axios.get(`/api/attendance?${params}`);
       setAttHistory(data);
@@ -329,13 +568,26 @@ export default function ManagerDashboard() {
     if (activeTab === 'attendance') {
       fetchAttendanceToday();
       fetchAttendanceHistory();
-      // tick every 60s so live "elapsed" durations refresh
       attTickRef.current = setInterval(() => forceTickAtt((n) => n + 1), 60000);
     } else {
       clearInterval(attTickRef.current);
     }
     return () => clearInterval(attTickRef.current);
   }, [activeTab, fetchAttendanceToday, fetchAttendanceHistory]);
+
+  const exportAttendance = () => {
+    exportToCsv('attendance-history.csv', [
+      { label: 'Engineer', get: (r) => r.engineer?.name || '' },
+      { label: 'Role', get: (r) => r.engineer?.role || '' },
+      { label: 'Date', get: (r) => r.date?.slice(0, 10) },
+      { label: 'Status', get: (r) => r.status },
+      { label: 'Check-In', get: (r) => (r.checkInTime ? new Date(r.checkInTime).toISOString() : '') },
+      { label: 'Check-Out', get: (r) => (r.checkOutTime ? new Date(r.checkOutTime).toISOString() : '') },
+      { label: 'Minutes Worked', get: (r) => r.minutesWorked ?? '' },
+      { label: 'Note', get: (r) => r.note || '' },
+    ], attHistory);
+    notify('Exported attendance CSV.');
+  };
 
   const ATT_OPTIONS = [
     { value: 'Present',     icon: '🟢' },
@@ -356,26 +608,48 @@ export default function ManagerDashboard() {
   };
 
   const boardStats = {
-    present:   attBoard.filter((r) => r.attendance?.status === 'Present').length,
-    wfh:       attBoard.filter((r) => r.attendance?.status === 'WFH').length,
-    leave:     attBoard.filter((r) => ['Sick Leave', 'OOO', 'On Vacation', 'Half Day'].includes(r.attendance?.status)).length,
-    notIn:     attBoard.filter((r) => !r.attendance).length,
+    present: attBoard.filter((r) => r.attendance?.status === 'Present').length,
+    wfh:     attBoard.filter((r) => r.attendance?.status === 'WFH').length,
+    leave:   attBoard.filter((r) => ['Sick Leave', 'OOO', 'On Vacation', 'Half Day'].includes(r.attendance?.status)).length,
+    notIn:   attBoard.filter((r) => !r.attendance).length,
   };
 
   const tabs = [
-    { id: 'engineers',  label: 'Engineers',    icon: '⚙' },
-    { id: 'tasks',      label: 'Tasks',        icon: '✓' },
-    { id: 'attendance', label: 'Attendance',   icon: '📅' },
-    { id: 'accounts',  label: 'User Accounts', icon: '👤' },
-    { id: 'chat',      label: 'Team Chat',    icon: '💬', badge: chatUnread },
+    { id: 'overview',   label: 'Overview',      icon: '📈' },
+    { id: 'engineers',  label: 'Engineers',     icon: '⚙' },
+    { id: 'tasks',      label: 'Tasks',         icon: '✓' },
+    { id: 'attendance', label: 'Attendance',    icon: '📅' },
+    { id: 'leaves',     label: 'Leaves',        icon: '🏖', badge: pendingLeaves },
+    { id: 'accounts',   label: 'User Accounts', icon: '👤' },
+    { id: 'activity',   label: 'Audit Log',     icon: '🧾' },
+    { id: 'chat',       label: 'Team Chat',     icon: '💬', badge: chatUnread },
   ];
+
+  const handleCommandSelect = useCallback(async ({ type, item }) => {
+    if (type === 'task') {
+      setActiveTab('tasks');
+      try {
+        const { data } = await axios.get(`/api/tasks/${item._id}`);
+        setSelectedTask(data);
+      } catch {
+        // fallback: stay on tasks tab
+      }
+    } else if (type === 'engineer') {
+      setActiveTab('engineers');
+      setEngSearch(item.name || '');
+    } else if (type === 'group') {
+      setActiveTab('chat');
+    }
+  }, []);
 
   return (
     <div className="dashboard">
-      <Navbar tabs={tabs} activeTab={activeTab} onTabChange={setActiveTab} />
+      <Navbar tabs={tabs} activeTab={activeTab} onTabChange={setActiveTab} onSelectResult={handleCommandSelect} />
       <div className="dashboard-body">
-        {error && <div className="alert alert-error">{error}</div>}
-        {success && <div className="alert alert-success">{success}</div>}
+        {/* ── Overview tab ── */}
+        {activeTab === 'overview' && (
+          <OverviewTab onNavigate={setActiveTab} />
+        )}
 
         {/* ── Engineers tab ── */}
         {activeTab === 'engineers' && (
@@ -424,23 +698,37 @@ export default function ManagerDashboard() {
               isEditing={!!editingId}
             />
 
-            <div className="filter-row">
-              {['All', 'Available', 'Allocated', 'On Leave'].map((f) => (
-                <button
-                  key={f}
-                  className={`filter-btn ${filter === f ? 'active' : ''}`}
-                  onClick={() => setFilter(f)}
-                >
-                  {f}
-                  <span className="filter-count">
-                    {f === 'All' ? engineers.length : engineers.filter((e) => e.status === f).length}
-                  </span>
+            <div className="toolbar-row">
+              <div className="filter-row">
+                {['All', 'Available', 'Allocated', 'On Leave'].map((f) => (
+                  <button
+                    key={f}
+                    className={`filter-btn ${filter === f ? 'active' : ''}`}
+                    onClick={() => setFilter(f)}
+                  >
+                    {f}
+                    <span className="filter-count">
+                      {f === 'All' ? engineers.length : engineers.filter((e) => e.status === f).length}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <div className="toolbar-right">
+                <input
+                  type="text"
+                  className="toolbar-search"
+                  placeholder="Filter by name, skill, project…"
+                  value={engSearch}
+                  onChange={(e) => setEngSearch(e.target.value)}
+                />
+                <button type="button" className="btn btn-secondary btn-sm" onClick={exportEngineers} disabled={filteredEngineers.length === 0}>
+                  ⬇ Export CSV
                 </button>
-              ))}
+              </div>
             </div>
 
             <EngineerList
-              engineers={filtered}
+              engineers={filteredEngineers}
               loading={engLoading}
               onEdit={handleEdit}
               onDelete={handleDelete}
@@ -448,21 +736,223 @@ export default function ManagerDashboard() {
           </>
         )}
 
-        {/* ── Tasks tab ── */}
+        {/* ── Tasks tab (Jira / ClickUp Board & List) ── */}
         {activeTab === 'tasks' && (
           <>
-            {/* Engineer occupancy overview */}
             <div className="card">
-              <h2>Engineer Occupancy</h2>
+              <div className="card-head-inline board-header-bar">
+                <div>
+                  <h2 style={{ border: 'none', padding: 0, margin: 0 }}>Tickets Board ({filteredTasks.length})</h2>
+                  <p className="card-sub">
+                    {taskView === 'kanban' && taskGroupBy === 'assignee'
+                      ? 'Drag cards across engineer columns to assign or reassign workload in real time.'
+                      : 'Click any card avatar to assign instantly, or use "+ Add card" inside any column.'}
+                  </p>
+                </div>
+                <div className="toolbar-right">
+                  {taskView === 'kanban' && (
+                    <div className="view-toggle" title="Group board columns by">
+                      <button
+                        type="button"
+                        className={`view-toggle-btn ${taskGroupBy === 'status' ? 'active' : ''}`}
+                        onClick={() => setTaskGroupBy('status')}
+                      >
+                        By Status
+                      </button>
+                      <button
+                        type="button"
+                        className={`view-toggle-btn ${taskGroupBy === 'assignee' ? 'active' : ''}`}
+                        onClick={() => setTaskGroupBy('assignee')}
+                      >
+                        By Assignee
+                      </button>
+                    </div>
+                  )}
+                  <div className="view-toggle">
+                    <button
+                      type="button"
+                      className={`view-toggle-btn ${taskView === 'kanban' ? 'active' : ''}`}
+                      onClick={() => setTaskView('kanban')}
+                    >
+                      ▦ Board
+                    </button>
+                    <button
+                      type="button"
+                      className={`view-toggle-btn ${taskView === 'table' ? 'active' : ''}`}
+                      onClick={() => setTaskView('table')}
+                    >
+                      ≡ List
+                    </button>
+                  </div>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={exportTasks} disabled={filteredTasks.length === 0}>
+                    ⬇ CSV
+                  </button>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={openCreateTicket}>
+                    + New Ticket
+                  </button>
+                </div>
+              </div>
+
+              {/* Jira-style quick filter & avatar bar */}
+              <div className="board-filters-bar">
+                <input
+                  type="text"
+                  className="toolbar-search"
+                  placeholder="Search ticket, title, label, skill…"
+                  value={taskSearch}
+                  onChange={(e) => setTaskSearch(e.target.value)}
+                />
+                <select
+                  className="toolbar-select"
+                  value={taskTypeFilter}
+                  onChange={(e) => setTaskTypeFilter(e.target.value)}
+                >
+                  <option value="All">All Types</option>
+                  {ISSUE_TYPES.map((t) => (
+                    <option key={t.id} value={t.id}>{t.icon} {t.label}</option>
+                  ))}
+                </select>
+                <select
+                  className="toolbar-select"
+                  value={taskPriorityFilter}
+                  onChange={(e) => setTaskPriorityFilter(e.target.value)}
+                >
+                  <option value="All">All Priorities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+
+                {/* Avatar quick filters */}
+                <div className="avatar-filter-strip">
+                  <button
+                    type="button"
+                    className={`avatar-filter-pill ${taskAssigneeFilter === 'All' ? 'active' : ''}`}
+                    onClick={() => setTaskAssigneeFilter('All')}
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    className={`avatar-filter-pill ${taskAssigneeFilter === 'unassigned' ? 'active' : ''}`}
+                    onClick={() => setTaskAssigneeFilter((v) => (v === 'unassigned' ? 'All' : 'unassigned'))}
+                    title="Unassigned backlog tickets"
+                  >
+                    ○ Unassigned ({unassignedCount})
+                  </button>
+                  {engineers.map((eng) => {
+                    const occ = occupancy.find((o) => o._id === eng._id)?.occupancy ?? 0;
+                    const active = taskAssigneeFilter === eng._id;
+                    return (
+                      <button
+                        key={eng._id}
+                        type="button"
+                        className={`avatar-filter-chip ${active ? 'active' : ''}`}
+                        style={{ background: getAvatarColor(eng.name) }}
+                        title={`${eng.name} (${eng.role}) — ${occ}% occupied`}
+                        onClick={() => setTaskAssigneeFilter((v) => (v === eng._id ? 'All' : eng._id))}
+                      >
+                        {getInitials(eng.name)}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(taskFilter !== 'All' || taskPriorityFilter !== 'All' || taskTypeFilter !== 'All' || taskAssigneeFilter !== 'All' || taskSearch.trim()) && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      setTaskFilter('All');
+                      setTaskPriorityFilter('All');
+                      setTaskTypeFilter('All');
+                      setTaskAssigneeFilter('All');
+                      setTaskSearch('');
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
+
+              {taskView === 'table' && (
+                <div className="filter-row" style={{ marginTop: '0.65rem' }}>
+                  {['All', 'Todo', 'In Progress', 'In Review', 'Done', 'Blocked'].map((f) => (
+                    <button
+                      key={f}
+                      className={`filter-btn ${taskFilter === f ? 'active' : ''}`}
+                      onClick={() => setTaskFilter(f)}
+                    >
+                      {f}
+                      <span className="filter-count">
+                        {f === 'All' ? tasks.length : tasks.filter((t) => t.status === f).length}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ paddingTop: '0.85rem' }}>
+                {taskView === 'kanban' ? (
+                  taskLoading ? (
+                    <p className="state-message">Loading tickets…</p>
+                  ) : (
+                    <TaskKanban
+                      tasks={filteredTasks}
+                      engineers={engineers}
+                      occupancy={occupancy}
+                      groupBy={taskGroupBy}
+                      canManage
+                      onStatusChange={handleTaskStatusMove}
+                      onQuickAssign={handleTaskQuickAssign}
+                      onQuickPriority={handleTaskQuickPriority}
+                      onQuickCreate={handleQuickCreate}
+                      onOpenTask={(t) => setSelectedTask(t)}
+                      showEngineer
+                    />
+                  )
+                ) : (
+                  <TaskList
+                    tasks={filteredTasks}
+                    loading={taskLoading}
+                    engineers={engineers}
+                    occupancy={occupancy}
+                    canManage
+                    onStatusChange={handleTaskStatusMove}
+                    onQuickAssign={handleTaskQuickAssign}
+                    onQuickPriority={handleTaskQuickPriority}
+                    onEdit={handleTaskEdit}
+                    onDelete={handleTaskDelete}
+                    onOpenTask={(t) => setSelectedTask(t)}
+                    showEngineer
+                  />
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <h2>Team Workload / Occupancy</h2>
               {occupancy.length === 0 ? (
                 <p className="state-message">No engineers found.</p>
               ) : (
                 <div className="occupancy-grid">
                   {occupancy.map((eng) => (
-                    <div key={eng._id} className="occupancy-card">
+                    <button
+                      type="button"
+                      key={eng._id}
+                      className={`occupancy-card occupancy-card-btn ${taskAssigneeFilter === eng._id ? 'selected' : ''}`}
+                      onClick={() => setTaskAssigneeFilter((v) => (v === eng._id ? 'All' : eng._id))}
+                      title="Click to filter board by this engineer"
+                    >
                       <div className="occ-card-header">
-                        <div className="profile-avatar-lg occ-avatar">{eng.name.split(' ').map((n) => n[0]).slice(0, 2).join('').toUpperCase()}</div>
-                        <div>
+                        <div
+                          className="profile-avatar-lg occ-avatar"
+                          style={{ background: getAvatarColor(eng.name) }}
+                        >
+                          {getInitials(eng.name)}
+                        </div>
+                        <div style={{ textAlign: 'left' }}>
                           <div className="eng-name">{eng.name}</div>
                           <div className="eng-email">{eng.role}</div>
                         </div>
@@ -471,47 +961,10 @@ export default function ManagerDashboard() {
                         </span>
                       </div>
                       <OccupancyBar value={eng.occupancy} />
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
-            </div>
-
-            <TaskForm
-              formData={taskForm}
-              setFormData={setTaskForm}
-              onSubmit={handleTaskSubmit}
-              onCancel={handleTaskCancel}
-              isEditing={!!editingTaskId}
-              engineers={engineers}
-              occupancy={occupancy}
-            />
-
-            <div className="card">
-              <h2>All Tasks ({tasks.length})</h2>
-              <div className="filter-row" style={{ padding: '0.75rem 1.25rem 0' }}>
-                {['All', 'Todo', 'In Progress', 'In Review', 'Done', 'Blocked'].map((f) => (
-                  <button
-                    key={f}
-                    className={`filter-btn ${taskFilter === f ? 'active' : ''}`}
-                    onClick={() => setTaskFilter(f)}
-                  >
-                    {f}
-                    <span className="filter-count">
-                      {f === 'All' ? tasks.length : tasks.filter((t) => t.status === f).length}
-                    </span>
-                  </button>
-                ))}
-              </div>
-              <div style={{ padding: '0.75rem 0 0' }}>
-                <TaskList
-                  tasks={filteredTasks}
-                  loading={taskLoading}
-                  onEdit={handleTaskEdit}
-                  onDelete={handleTaskDelete}
-                  showEngineer
-                />
-              </div>
             </div>
           </>
         )}
@@ -519,8 +972,7 @@ export default function ManagerDashboard() {
         {/* ── Attendance tab ── */}
         {activeTab === 'attendance' && (
           <>
-            {/* Today's stats */}
-            <div className="stats-row" style={{ gridTemplateColumns: 'repeat(4,1fr)' }}>
+            <div className="stats-row">
               <div className="stat-card stat-available">
                 <span className="stat-value">{boardStats.present}</span>
                 <span className="stat-label">🟢 Present</span>
@@ -539,7 +991,6 @@ export default function ManagerDashboard() {
               </div>
             </div>
 
-            {/* Today's board */}
             <div className="card">
               <h2>Today's Attendance — {new Date().toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</h2>
               {attLoading ? (
@@ -587,10 +1038,14 @@ export default function ManagerDashboard() {
               )}
             </div>
 
-            {/* History / filter */}
             <div className="card">
-              <h2>Attendance History</h2>
-              <div className="att-filter-row">
+              <div className="card-head-inline">
+                <h2>Attendance History</h2>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={exportAttendance} disabled={attHistory.length === 0}>
+                  ⬇ Export CSV
+                </button>
+              </div>
+              <div className="att-filter-row" style={{ marginTop: '0.75rem' }}>
                 <div className="form-group" style={{ flex: 1 }}>
                   <label>From</label>
                   <input type="date" value={attFrom} onChange={(e) => setAttFrom(e.target.value)} />
@@ -632,7 +1087,7 @@ export default function ManagerDashboard() {
                     </thead>
                     <tbody>
                       {attHistory.map((rec) => {
-                        const isToday = rec.date?.slice(0,10) === new Date().toISOString().slice(0,10);
+                        const isToday = rec.date?.slice(0, 10) === new Date().toISOString().slice(0, 10);
                         const hoursStr = rec.checkInTime
                           ? fmtDuration(rec.checkInTime, rec.checkOutTime || (isToday ? undefined : null))
                           : '—';
@@ -651,27 +1106,27 @@ export default function ManagerDashboard() {
                                 {ATT_OPTIONS.find((o) => o.value === rec.status)?.icon} {rec.status}
                               </span>
                             </td>
-                            <td style={{ fontSize: '0.82rem', color: '#718096', whiteSpace: 'nowrap' }}>
+                            <td style={{ fontSize: '0.82rem', color: 'var(--text-2)', whiteSpace: 'nowrap' }}>
                               {rec.checkInTime
                                 ? new Date(rec.checkInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                                : <span style={{ color: '#a0aec0' }}>—</span>}
+                                : <span style={{ color: 'var(--text-3)' }}>—</span>}
                             </td>
-                            <td style={{ fontSize: '0.82rem', color: '#718096', whiteSpace: 'nowrap' }}>
+                            <td style={{ fontSize: '0.82rem', color: 'var(--text-2)', whiteSpace: 'nowrap' }}>
                               {rec.checkOutTime
                                 ? new Date(rec.checkOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                                 : isLive
-                                  ? <span style={{ color: '#a0aec0', fontStyle: 'italic' }}>Still working</span>
-                                  : <span style={{ color: '#a0aec0' }}>—</span>}
+                                  ? <span style={{ color: 'var(--text-3)', fontStyle: 'italic' }}>Still working</span>
+                                  : <span style={{ color: 'var(--text-3)' }}>—</span>}
                             </td>
                             <td>
                               {rec.checkInTime ? (
                                 <span className={`att-hours-chip ${isLive ? 'att-hours-live' : 'att-hours-done'}`}>
-                                  {isLive ? '⏱' : '✓'} {hoursStr}{isLive ? '' : ''}
+                                  {isLive ? '⏱' : '✓'} {hoursStr}
                                 </span>
-                              ) : <span style={{ color: '#a0aec0', fontSize: '0.82rem' }}>—</span>}
+                              ) : <span style={{ color: 'var(--text-3)', fontSize: '0.82rem' }}>—</span>}
                             </td>
-                            <td style={{ fontSize: '0.82rem', color: '#718096', maxWidth: '180px' }}>
-                              {rec.note || <span style={{ color: '#a0aec0' }}>—</span>}
+                            <td style={{ fontSize: '0.82rem', color: 'var(--text-2)', maxWidth: '180px' }}>
+                              {rec.note || <span style={{ color: 'var(--text-3)' }}>—</span>}
                             </td>
                           </tr>
                         );
@@ -684,10 +1139,14 @@ export default function ManagerDashboard() {
           </>
         )}
 
+        {/* ── Leaves tab ── */}
+        {activeTab === 'leaves' && (
+          <LeavesTab onPendingCountChange={setPendingLeaves} />
+        )}
+
         {/* ── User Accounts tab ── */}
         {activeTab === 'accounts' && (
           <>
-            {/* Create account form */}
             <div className="card">
               <h2>Create New Account</h2>
               <form onSubmit={handleCreateAccount}>
@@ -745,7 +1204,6 @@ export default function ManagerDashboard() {
               </form>
             </div>
 
-            {/* Users list */}
             <div className="card">
               <h2>All Accounts ({users.length})</h2>
               {accLoading ? (
@@ -768,16 +1226,15 @@ export default function ManagerDashboard() {
                       {users.map((u) => (
                         <tr key={u._id}>
                           <td className="eng-name">{u.name}</td>
-                          <td style={{ color: '#718096', fontSize: '0.88rem' }}>{u.email}</td>
+                          <td style={{ color: 'var(--text-2)', fontSize: '0.88rem' }}>{u.email}</td>
                           <td>
                             <span className={`acc-role-badge ${u.role}`}>{u.role}</span>
                           </td>
-                          <td style={{ color: '#a0aec0', fontSize: '0.82rem' }}>
+                          <td style={{ color: 'var(--text-3)', fontSize: '0.82rem' }}>
                             {new Date(u.createdAt).toLocaleDateString()}
                           </td>
                           <td>
                             <div className="td-actions">
-                              {/* Reset password: admin → anyone; manager → engineers only */}
                               {(isAdmin || u.role === 'engineer') && (
                                 resettingId === u._id ? (
                                   <div className="inline-reset">
@@ -811,7 +1268,6 @@ export default function ManagerDashboard() {
                                   </button>
                                 )
                               )}
-                              {/* Delete: admin only, cannot delete own account */}
                               {isAdmin && u._id !== user?.id && (
                                 <button
                                   className="btn btn-delete"
@@ -831,11 +1287,43 @@ export default function ManagerDashboard() {
             </div>
           </>
         )}
+
+        {/* ── Audit Activity Log tab ── */}
+        {activeTab === 'activity' && <ActivityTab />}
+
         {/* ── Chat tab — always mounted so socket listeners stay alive ── */}
         <div className={`card chat-card${activeTab !== 'chat' ? ' chat-hidden' : ''}`}>
           <ChatTab socket={socket} onUnreadChange={setChatUnread} />
         </div>
       </div>
+
+      <TaskForm
+        isOpen={taskModalOpen}
+        formData={taskForm}
+        setFormData={setTaskForm}
+        onSubmit={handleTaskSubmit}
+        onCancel={handleTaskCancel}
+        isEditing={!!editingTaskId}
+        editingTaskId={editingTaskId}
+        editingTaskLoad={editingTaskMeta.load}
+        editingTaskAssignee={editingTaskMeta.assignee}
+        engineers={engineers}
+        occupancy={occupancy}
+      />
+
+      {selectedTask && (
+        <TaskDetailModal
+          task={selectedTask}
+          socket={socket}
+          engineers={engineers}
+          occupancy={occupancy}
+          canManage
+          onClose={() => setSelectedTask(null)}
+          onTaskUpdated={handleTaskUpdatedFromModal}
+          onEdit={handleTaskEdit}
+          onDelete={handleTaskDelete}
+        />
+      )}
     </div>
   );
 }
